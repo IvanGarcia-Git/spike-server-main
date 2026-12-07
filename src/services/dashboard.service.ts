@@ -5,7 +5,53 @@ import { User } from '../models/user.entity';
 import { Liquidation } from '../models/liquidation.entity';
 import { Customer } from '../models/customer.entity';
 import { Roles } from '../enums/roles.enum';
-import { Between, IsNull, Not, In } from 'typeorm';
+import { Between, Not, In, And, MoreThanOrEqual, LessThan, SelectQueryBuilder } from 'typeorm';
+
+/**
+ * Objetivo mensual de contratos por agente/colaborador.
+ * Todas las comparaciones se hacen contra los contratos del mes en curso.
+ */
+export const OBJETIVO_MENSUAL_AGENTE = 50;
+/** Objetivo semanal derivado del mensual (≈ 4 semanas por mes). */
+export const OBJETIVO_SEMANAL_AGENTE = Math.round(OBJETIVO_MENSUAL_AGENTE / 4);
+
+/**
+ * Alcance de datos del dashboard.
+ * - userIds === null → sin restricción (admin / agente, comportamiento global).
+ * - userIds = [..] → sólo datos (contratos, liquidaciones, usuarios) de esos usuarios.
+ */
+export type DashboardScope = { userIds: number[] | null };
+export const GLOBAL_SCOPE: DashboardScope = { userIds: null };
+
+/**
+ * Rango [start, end) de un mes. `end` es el primer día del mes siguiente a las 00:00,
+ * por lo que hay que filtrar con `>= start AND < end` para incluir todo el último día.
+ * Acepta monthIndex fuera de 0..11 (p.ej. -1 = diciembre del año anterior).
+ */
+export function monthRange(year: number, monthIndex: number): { start: Date; end: Date } {
+  return {
+    start: new Date(year, monthIndex, 1),
+    end: new Date(year, monthIndex + 1, 1),
+  };
+}
+
+/** Operador TypeORM para un rango semiabierto [start, end). */
+export function dateRange(start: Date, end: Date) {
+  return And(MoreThanOrEqual(start), LessThan(end));
+}
+
+/** Operador TypeORM para todo un mes [día 1 00:00, día 1 del mes siguiente 00:00). */
+export function monthFilter(year: number, monthIndex: number) {
+  const { start, end } = monthRange(year, monthIndex);
+  return dateRange(start, end);
+}
+
+/** Suma un día (para convertir una fecha final inclusiva en un límite exclusivo). */
+function addDays(date: Date, days: number): Date {
+  const d = new Date(date);
+  d.setDate(d.getDate() + days);
+  return d;
+}
 
 export class DashboardService {
   private contractRepository = dataSource.getRepository(Contract);
@@ -14,19 +60,39 @@ export class DashboardService {
   private liquidationRepository = dataSource.getRepository(Liquidation);
   private customerRepository = dataSource.getRepository(Customer);
 
-  async getGeneralStats(userId?: number) {
+  // ===== Helpers de alcance (scope) =====
+
+  /** Filtro `userId IN (...)` para find() de Contract / Liquidation. Vacío si no hay scope. */
+  private ownerWhere(scope: DashboardScope): { userId?: any } {
+    return scope.userIds ? { userId: In(scope.userIds) } : {};
+  }
+
+  /** Filtro `id IN (...)` para find() de User. Vacío si no hay scope. */
+  private userWhere(scope: DashboardScope): { id?: any } {
+    return scope.userIds ? { id: In(scope.userIds) } : {};
+  }
+
+  /** Añade `alias.userId IN (...)` a un QueryBuilder si hay scope. */
+  private applyScope<T>(qb: SelectQueryBuilder<T>, alias: string, scope: DashboardScope): SelectQueryBuilder<T> {
+    if (scope.userIds) {
+      qb.andWhere(`${alias}.userId IN (:...scopeUserIds)`, { scopeUserIds: scope.userIds });
+    }
+    return qb;
+  }
+
+  async getGeneralStats(userId?: number, scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       // Obtener todos los usuarios (colaboradores y agentes, excluyendo admins)
       const allUsers = await this.userRepository.find({
         where: {
-          role: In([Roles.Agente, Roles.Colaborador])
+          role: In([Roles.Agente, Roles.Colaborador]),
+          ...this.userWhere(scope)
         }
       });
 
-      // Calcular fecha del mes actual
+      // Calcular rango del mes actual [inicio, inicio del mes siguiente)
       const currentDate = new Date();
-      const startOfMonth = new Date(currentDate.getFullYear(), currentDate.getMonth(), 1);
-      const endOfMonth = new Date(currentDate.getFullYear(), currentDate.getMonth() + 1, 0);
+      const monthOfStats = monthFilter(currentDate.getFullYear(), currentDate.getMonth());
 
       // Inicializar contadores globales
       let totalColaboradoresAgentes = allUsers.length;
@@ -37,7 +103,8 @@ export class DashboardService {
       // Calcular contratos y comisiones totales del mes para todos los usuarios
       const contractosMes = await this.contractRepository.find({
         where: {
-          createdAt: Between(startOfMonth, endOfMonth)
+          createdAt: monthOfStats,
+          ...this.ownerWhere(scope)
         },
         relations: ['user']
       });
@@ -47,7 +114,8 @@ export class DashboardService {
       // Calcular comisiones del mes (suma de todas las liquidaciones del mes)
       const monthlyLiquidations = await this.liquidationRepository.find({
         where: {
-          createdAt: Between(startOfMonth, endOfMonth)
+          createdAt: monthOfStats,
+          ...this.ownerWhere(scope)
         },
         relations: ['liquidationContracts']
       });
@@ -60,10 +128,10 @@ export class DashboardService {
       }, 0);
 
       // Calcular clientes únicos totales (de todos los usuarios)
-      const uniqueCustomers = await this.contractRepository
+      const uniqueCustomersQb = this.contractRepository
         .createQueryBuilder('contract')
-        .select('COUNT(DISTINCT contract.customerId)', 'count')
-        .getRawOne();
+        .select('COUNT(DISTINCT contract.customerId)', 'count');
+      const uniqueCustomers = await this.applyScope(uniqueCustomersQb, 'contract', scope).getRawOne();
 
       totalClientesUnicos = Number(uniqueCustomers.count || 0);
 
@@ -83,12 +151,13 @@ export class DashboardService {
     }
   }
 
-  async getTopAgents(limit: number = 5) {
+  async getTopAgents(limit: number = 5, scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       // Obtener solo Agentes
       const agents = await this.userRepository.find({
         where: {
-          role: Roles.Agente
+          role: Roles.Agente,
+          ...this.userWhere(scope)
         },
         relations: ['contracts']
       });
@@ -104,10 +173,7 @@ export class DashboardService {
         const monthlyContracts = await this.contractRepository.count({
           where: {
             user: { id: agent.id },
-            createdAt: Between(
-              new Date(currentYear, currentMonth, 1),
-              new Date(currentYear, currentMonth + 1, 0)
-            )
+            createdAt: monthFilter(currentYear, currentMonth)
           }
         });
 
@@ -118,10 +184,7 @@ export class DashboardService {
         const previousMonthContracts = await this.contractRepository.count({
           where: {
             user: { id: agent.id },
-            createdAt: Between(
-              new Date(previousYear, previousMonth, 1),
-              new Date(previousYear, previousMonth + 1, 0)
-            )
+            createdAt: monthFilter(previousYear, previousMonth)
           }
         });
 
@@ -130,17 +193,14 @@ export class DashboardService {
           ? Math.round(((monthlyContracts - previousMonthContracts) / previousMonthContracts) * 100)
           : (monthlyContracts > 0 ? 100 : 0);
 
-        const objetivo = 140; // Objetivo por defecto
+        const objetivo = OBJETIVO_MENSUAL_AGENTE; // Objetivo mensual (contratos del mes en curso)
         const porcentaje = Math.round((monthlyContracts / objetivo) * 100);
 
         // Calcular comisiones del mes
         const liquidations = await this.liquidationRepository.find({
           where: {
             user: { id: agent.id },
-            createdAt: Between(
-              new Date(currentYear, currentMonth, 1),
-              new Date(currentYear, currentMonth + 1, 0)
-            )
+            createdAt: monthFilter(currentYear, currentMonth)
           },
           relations: ['liquidationContracts']
         });
@@ -192,12 +252,13 @@ export class DashboardService {
     }
   }
 
-  async getTopColaboradores(limit: number = 5) {
+  async getTopColaboradores(limit: number = 5, scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       // Obtener solo Colaboradores
       const colaboradores = await this.userRepository.find({
         where: {
-          role: Roles.Colaborador
+          role: Roles.Colaborador,
+          ...this.userWhere(scope)
         },
         relations: ['contracts']
       });
@@ -213,10 +274,7 @@ export class DashboardService {
         const monthlyContracts = await this.contractRepository.count({
           where: {
             user: { id: colaborador.id },
-            createdAt: Between(
-              new Date(currentYear, currentMonth, 1),
-              new Date(currentYear, currentMonth + 1, 0)
-            )
+            createdAt: monthFilter(currentYear, currentMonth)
           }
         });
 
@@ -227,10 +285,7 @@ export class DashboardService {
         const previousMonthContracts = await this.contractRepository.count({
           where: {
             user: { id: colaborador.id },
-            createdAt: Between(
-              new Date(previousYear, previousMonth, 1),
-              new Date(previousYear, previousMonth + 1, 0)
-            )
+            createdAt: monthFilter(previousYear, previousMonth)
           }
         });
 
@@ -239,17 +294,14 @@ export class DashboardService {
           ? Math.round(((monthlyContracts - previousMonthContracts) / previousMonthContracts) * 100)
           : (monthlyContracts > 0 ? 100 : 0);
 
-        const objetivo = 140; // Objetivo por defecto
+        const objetivo = OBJETIVO_MENSUAL_AGENTE; // Objetivo mensual (contratos del mes en curso)
         const porcentaje = Math.round((monthlyContracts / objetivo) * 100);
 
         // Calcular comisiones del mes
         const liquidations = await this.liquidationRepository.find({
           where: {
             user: { id: colaborador.id },
-            createdAt: Between(
-              new Date(currentYear, currentMonth, 1),
-              new Date(currentYear, currentMonth + 1, 0)
-            )
+            createdAt: monthFilter(currentYear, currentMonth)
           },
           relations: ['liquidationContracts']
         });
@@ -301,8 +353,14 @@ export class DashboardService {
     }
   }
 
-  async getLeadsByState() {
+  async getLeadsByState(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
+      // Los leads no tienen un propietario fiable (no hay userId en Lead):
+      // para un usuario con alcance restringido no se exponen datos globales.
+      if (scope.userIds) {
+        return [];
+      }
+
       const states = await this.leadRepository
         .createQueryBuilder('lead')
         .leftJoin('lead.leadState', 'leadState')
@@ -324,7 +382,7 @@ export class DashboardService {
     }
   }
 
-  async getMonthlySales(year: number) {
+  async getMonthlySales(year: number, scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const months = [
         'Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun',
@@ -332,12 +390,10 @@ export class DashboardService {
       ];
 
       const salesByMonth = await Promise.all(months.map(async (month, index) => {
-        const startDate = new Date(year, index, 1);
-        const endDate = new Date(year, index + 1, 0);
-
         const count = await this.contractRepository.count({
           where: {
-            createdAt: Between(startDate, endDate)
+            createdAt: monthFilter(year, index),
+            ...this.ownerWhere(scope)
           }
         });
 
@@ -354,13 +410,14 @@ export class DashboardService {
     }
   }
 
-  async getUpcomingLiquidations(limit: number = 5) {
+  async getUpcomingLiquidations(limit: number = 5, scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const { LiquidationStatus } = await import('../models/liquidation.entity');
       
       const liquidations = await this.liquidationRepository.find({
         where: {
-          status: Not(LiquidationStatus.PAGADA)
+          status: Not(LiquidationStatus.PAGADA),
+          ...this.ownerWhere(scope)
         },
         relations: ['user', 'liquidationContracts'],
         order: {
@@ -389,11 +446,12 @@ export class DashboardService {
     }
   }
 
-  async getWeeklyActivity() {
+  async getWeeklyActivity(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const agents = await this.userRepository.find({
         where: {
-          role: In([Roles.Agente, Roles.Colaborador])
+          role: In([Roles.Agente, Roles.Colaborador]),
+          ...this.userWhere(scope)
         },
         take: 5
       });
@@ -415,7 +473,7 @@ export class DashboardService {
           const dayContracts = await this.contractRepository.count({
             where: {
               user: { id: agent.id },
-              createdAt: Between(dayDate, nextDay)
+              createdAt: dateRange(dayDate, nextDay)
             }
           });
 
@@ -441,13 +499,14 @@ export class DashboardService {
     }
   }
 
-  async getContractsByState() {
+  async getContractsByState(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
-      const states = await this.contractRepository
+      const statesQb = this.contractRepository
         .createQueryBuilder('contract')
         .leftJoin('contract.contractState', 'contractState')
         .select('contractState.name', 'state')
-        .addSelect('COUNT(contract.id)', 'count')
+        .addSelect('COUNT(contract.id)', 'count');
+      const states = await this.applyScope(statesQb, 'contract', scope)
         .groupBy('contractState.name')
         .getRawMany();
 
@@ -474,7 +533,7 @@ export class DashboardService {
     }
   }
 
-  async getActivityCalendar() {
+  async getActivityCalendar(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const weeks = 52;
       const activityData = [];
@@ -487,7 +546,8 @@ export class DashboardService {
 
         const weekActivity = await this.contractRepository.count({
           where: {
-            createdAt: Between(weekStart, weekEnd)
+            createdAt: dateRange(weekStart, weekEnd),
+            ...this.ownerWhere(scope)
           }
         });
 
@@ -505,16 +565,16 @@ export class DashboardService {
     }
   }
 
-  async getFinancialMetrics() {
+  async getFinancialMetrics(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const currentDate = new Date();
-      const startOfMonth = new Date(currentDate.getFullYear(), currentDate.getMonth(), 1);
-      const endOfMonth = new Date(currentDate.getFullYear(), currentDate.getMonth() + 1, 0);
+      const { start: startOfMonth, end: startOfNextMonth } = monthRange(currentDate.getFullYear(), currentDate.getMonth());
 
       // Calcular ingresos
       const incomeLiquidations = await this.liquidationRepository.find({
         where: {
-          createdAt: Between(startOfMonth, endOfMonth)
+          createdAt: dateRange(startOfMonth, startOfNextMonth),
+          ...this.ownerWhere(scope)
         },
         relations: ['liquidationContracts']
       });
@@ -530,7 +590,8 @@ export class DashboardService {
       const cancelledContracts = await this.contractRepository.count({
         where: {
           contractStateId: 7, // Assuming 7 is the ID for cancelled state
-          updatedAt: Between(startOfMonth, endOfMonth)
+          updatedAt: dateRange(startOfMonth, startOfNextMonth),
+          ...this.ownerWhere(scope)
         }
       });
 
@@ -554,7 +615,7 @@ export class DashboardService {
     }
   }
 
-  async getSalesVsTarget() {
+  async getSalesVsTarget(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const currentYear = new Date().getFullYear();
       const months = ['Nov', 'Dec', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct'];
@@ -563,18 +624,17 @@ export class DashboardService {
         const actualMonth = index < 2 ? index + 10 : index - 2;
         const year = index < 2 ? currentYear - 1 : currentYear;
         
-        const startDate = new Date(year, actualMonth, 1);
-        const endDate = new Date(year, actualMonth + 1, 0);
-
         const contracts = await this.contractRepository.find({
           where: {
-            createdAt: Between(startDate, endDate)
+            createdAt: monthFilter(year, actualMonth),
+            ...this.ownerWhere(scope)
           }
         });
 
         const liquidations = await this.liquidationRepository.find({
           where: {
-            createdAt: Between(startDate, endDate)
+            createdAt: monthFilter(year, actualMonth),
+            ...this.ownerWhere(scope)
           },
           relations: ['liquidationContracts']
         });
@@ -593,9 +653,10 @@ export class DashboardService {
         return {
           month,
           target,
-          ingresos: monthlyIncome || Math.floor(Math.random() * 20000) + 70000,
-          beneficio: beneficio || Math.floor(Math.random() * 15000) + 40000,
-          retornos: retornos || Math.floor(Math.random() * 5000) + 5000
+          // Con alcance restringido se devuelven sólo valores reales (sin relleno de ejemplo)
+          ingresos: scope.userIds ? monthlyIncome : (monthlyIncome || Math.floor(Math.random() * 20000) + 70000),
+          beneficio: scope.userIds ? beneficio : (beneficio || Math.floor(Math.random() * 15000) + 40000),
+          retornos: scope.userIds ? retornos : (retornos || Math.floor(Math.random() * 5000) + 5000)
         };
       }));
 
@@ -606,9 +667,12 @@ export class DashboardService {
     }
   }
 
-  async getHistoricalLiquidations() {
+  async getHistoricalLiquidations(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const liquidations = await this.liquidationRepository.find({
+        where: {
+          ...this.ownerWhere(scope)
+        },
         relations: ['user', 'liquidationContracts'],
         order: {
           createdAt: 'DESC'
@@ -660,7 +724,7 @@ export class DashboardService {
     return result;
   }
 
-  async getFullDashboard(userId?: number) {
+  async getFullDashboard(userId?: number, scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const [
         stats,
@@ -676,18 +740,18 @@ export class DashboardService {
         salesVsTarget,
         historicalLiquidations
       ] = await Promise.all([
-        this.getGeneralStats(userId),
-        this.getTopAgents(5),
-        this.getTopColaboradores(5),
-        this.getLeadsByState(),
-        this.getMonthlySales(new Date().getFullYear()),
-        this.getUpcomingLiquidations(5),
-        this.getWeeklyActivity(),
-        this.getContractsByState(),
-        this.getActivityCalendar(),
-        this.getFinancialMetrics(),
-        this.getSalesVsTarget(),
-        this.getHistoricalLiquidations()
+        this.getGeneralStats(userId, scope),
+        this.getTopAgents(5, scope),
+        this.getTopColaboradores(5, scope),
+        this.getLeadsByState(scope),
+        this.getMonthlySales(new Date().getFullYear(), scope),
+        this.getUpcomingLiquidations(5, scope),
+        this.getWeeklyActivity(scope),
+        this.getContractsByState(scope),
+        this.getActivityCalendar(scope),
+        this.getFinancialMetrics(scope),
+        this.getSalesVsTarget(scope),
+        this.getHistoricalLiquidations(scope)
       ]);
 
       return {
@@ -712,15 +776,18 @@ export class DashboardService {
 
   // ===== SECCIÓN FACTURACIÓN =====
 
-  async getIngresosPorTarifa(startDate?: Date, endDate?: Date) {
+  /** `endDate` es un límite EXCLUSIVO (createdAt < endDate). Por defecto, el mes en curso. */
+  async getIngresosPorTarifa(startDate?: Date, endDate?: Date, scope: DashboardScope = GLOBAL_SCOPE) {
     try {
-      const start = startDate || new Date(new Date().getFullYear(), new Date().getMonth(), 1);
-      const end = endDate || new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0);
+      const currentMonth = monthRange(new Date().getFullYear(), new Date().getMonth());
+      const start = startDate || currentMonth.start;
+      const end = endDate || currentMonth.end;
 
       const contracts = await this.contractRepository.find({
         where: {
-          createdAt: Between(start, end),
-          payed: true
+          createdAt: dateRange(start, end),
+          payed: true,
+          ...this.ownerWhere(scope)
         },
         relations: ['rate', 'company']
       });
@@ -747,40 +814,46 @@ export class DashboardService {
     }
   }
 
-  async getCobradoVsPorCobrar(startDate?: Date, endDate?: Date) {
+  /** `endDate` es un límite EXCLUSIVO (createdAt < endDate). Por defecto, el mes en curso. */
+  async getCobradoVsPorCobrar(startDate?: Date, endDate?: Date, scope: DashboardScope = GLOBAL_SCOPE) {
     try {
-      const start = startDate || new Date(new Date().getFullYear(), new Date().getMonth(), 1);
-      const end = endDate || new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0);
+      const currentMonth = monthRange(new Date().getFullYear(), new Date().getMonth());
+      const start = startDate || currentMonth.start;
+      const end = endDate || currentMonth.end;
 
       const contratosCobrados = await this.contractRepository.count({
         where: {
-          createdAt: Between(start, end),
-          payed: true
+          createdAt: dateRange(start, end),
+          payed: true,
+          ...this.ownerWhere(scope)
         }
       });
 
       const contratosPorCobrar = await this.contractRepository.count({
         where: {
-          createdAt: Between(start, end),
+          createdAt: dateRange(start, end),
           payed: false,
-          isDraft: false
+          isDraft: false,
+          ...this.ownerWhere(scope)
         }
       });
 
       // Calcular importes
       const cobradosContracts = await this.contractRepository.find({
         where: {
-          createdAt: Between(start, end),
-          payed: true
+          createdAt: dateRange(start, end),
+          payed: true,
+          ...this.ownerWhere(scope)
         },
         relations: ['rate']
       });
 
       const porCobrarContracts = await this.contractRepository.find({
         where: {
-          createdAt: Between(start, end),
+          createdAt: dateRange(start, end),
           payed: false,
-          isDraft: false
+          isDraft: false,
+          ...this.ownerWhere(scope)
         },
         relations: ['rate']
       });
@@ -805,15 +878,18 @@ export class DashboardService {
     }
   }
 
-  async getFuentesIngreso(startDate?: Date, endDate?: Date) {
+  /** `endDate` es un límite EXCLUSIVO (createdAt < endDate). Por defecto, el mes en curso. */
+  async getFuentesIngreso(startDate?: Date, endDate?: Date, scope: DashboardScope = GLOBAL_SCOPE) {
     try {
-      const start = startDate || new Date(new Date().getFullYear(), new Date().getMonth(), 1);
-      const end = endDate || new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0);
+      const currentMonth = monthRange(new Date().getFullYear(), new Date().getMonth());
+      const start = startDate || currentMonth.start;
+      const end = endDate || currentMonth.end;
 
       const contracts = await this.contractRepository.find({
         where: {
-          createdAt: Between(start, end),
-          payed: true
+          createdAt: dateRange(start, end),
+          payed: true,
+          ...this.ownerWhere(scope)
         },
         relations: ['channel', 'rate']
       });
@@ -857,10 +933,7 @@ export class DashboardService {
       const currentYear = new Date().getFullYear();
 
       const whereClause: any = {
-        createdAt: Between(
-          new Date(currentYear, currentMonth, 1),
-          new Date(currentYear, currentMonth + 1, 0)
-        ),
+        createdAt: monthFilter(currentYear, currentMonth),
         payed: true
       };
 
@@ -878,7 +951,7 @@ export class DashboardService {
 
       // Objetivo por defecto (puede ser configurable por usuario en el futuro)
       const objetivoEconomico = 100000;
-      const objetivoPuntos = 140;
+      const objetivoPuntos = OBJETIVO_MENSUAL_AGENTE; // contratos del mes en curso
 
       const progresoEconomico = Math.min(100, (ventasRealizadas / objetivoEconomico) * 100);
       const progresoPuntos = Math.min(100, (puntosRealizados / objetivoPuntos) * 100);
@@ -901,15 +974,13 @@ export class DashboardService {
     }
   }
 
-  async getIngresosRecurrentes() {
+  async getIngresosRecurrentes(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
-      // Contratos con fechas de expiración futuras que están activos
-      const currentDate = new Date();
-
       const contractsRecurrentes = await this.contractRepository.find({
         where: {
           payed: true,
-          isDraft: false
+          isDraft: false,
+          ...this.ownerWhere(scope)
         },
         relations: ['rate']
       });
@@ -953,8 +1024,7 @@ export class DashboardService {
     try {
       const currentMonth = new Date().getMonth();
       const currentYear = new Date().getFullYear();
-      const startOfMonth = new Date(currentYear, currentMonth, 1);
-      const endOfMonth = new Date(currentYear, currentMonth + 1, 0);
+      const { start: startOfMonth, end: startOfNextMonth } = monthRange(currentYear, currentMonth);
 
       // Contratos activos
       const contratosActivos = await this.contractRepository.count({
@@ -969,7 +1039,7 @@ export class DashboardService {
       const contratosMes = await this.contractRepository.find({
         where: {
           user: { id: userId },
-          createdAt: Between(startOfMonth, endOfMonth)
+          createdAt: dateRange(startOfMonth, startOfNextMonth)
         },
         relations: ['rate']
       });
@@ -1013,7 +1083,7 @@ export class DashboardService {
       const nuevosClientes = await this.contractRepository
         .createQueryBuilder('contract')
         .where('contract.userId = :userId', { userId })
-        .andWhere('contract.createdAt BETWEEN :start AND :end', { start: startOfMonth, end: endOfMonth })
+        .andWhere('contract.createdAt >= :start AND contract.createdAt < :end', { start: startOfMonth, end: startOfNextMonth })
         .select('COUNT(DISTINCT contract.customerId)', 'count')
         .getRawOne();
 
@@ -1136,10 +1206,11 @@ export class DashboardService {
     }
   }
 
-  async getTiemposActivacionPorCompania(userId?: number) {
+  async getTiemposActivacionPorCompania(userId?: number, scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const whereClause: any = {
-        payed: true
+        payed: true,
+        ...this.ownerWhere(scope)
       };
 
       if (userId) {
@@ -1229,10 +1300,7 @@ export class DashboardService {
       const contratosMes = await this.contractRepository.count({
         where: {
           user: { id: userId },
-          createdAt: Between(
-            new Date(currentYear, currentMonth, 1),
-            new Date(currentYear, currentMonth + 1, 0)
-          ),
+          createdAt: monthFilter(currentYear, currentMonth),
           payed: true
         }
       });
@@ -1241,15 +1309,12 @@ export class DashboardService {
       const mesAnterior = await this.contractRepository.count({
         where: {
           user: { id: userId },
-          createdAt: Between(
-            new Date(currentYear, currentMonth - 1, 1),
-            new Date(currentYear, currentMonth, 0)
-          ),
+          createdAt: monthFilter(currentYear, currentMonth - 1),
           payed: true
         }
       });
 
-      const objetivo = 140; // Objetivo por defecto
+      const objetivo = OBJETIVO_MENSUAL_AGENTE; // Objetivo mensual (contratos del mes en curso)
       const porcentaje = Math.min(100, Math.round((contratosMes / objetivo) * 100));
       const crecimiento = mesAnterior > 0 ? Math.round(((contratosMes - mesAnterior) / mesAnterior) * 100) : 0;
 
@@ -1281,10 +1346,7 @@ export class DashboardService {
         const contratos = await this.contractRepository.count({
           where: {
             user: { id: userId },
-            createdAt: Between(
-              new Date(year, adjustedMonth, 1),
-              new Date(year, adjustedMonth + 1, 0)
-            ),
+            createdAt: monthFilter(year, adjustedMonth),
             payed: true
           }
         });
@@ -1372,12 +1434,13 @@ export class DashboardService {
    * Obtiene estadísticas de contratos por compañía agrupados por tipo (Luz, Gas, Telefonía)
    * para todos los agentes
    */
-  async getContratosGeneralesPorCompania() {
+  async getContratosGeneralesPorCompania(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
-      // Obtener todos los agentes
+      // Obtener todos los agentes (o sólo los del alcance)
       const agentes = await this.userRepository.find({
         where: {
-          role: Roles.Agente
+          role: Roles.Agente,
+          ...this.userWhere(scope)
         }
       });
 
@@ -1428,6 +1491,11 @@ export class DashboardService {
         .filter(c => c.tipo === 'Telefonía')
         .sort((a, b) => b.cantidad - a.cantidad);
 
+      // Con alcance restringido no se rellenan datos de ejemplo
+      if (scope.userIds) {
+        return { luz, gas, telefonia, total: contracts.length };
+      }
+
       // Si no hay datos, usar datos de ejemplo
       if (luz.length === 0) {
         luz = [
@@ -1477,12 +1545,13 @@ export class DashboardService {
    * Obtiene la distribución general de clientes Particulares vs Empresas
    * para todos los agentes
    */
-  async getDistribucionClientesGeneralAgentes() {
+  async getDistribucionClientesGeneralAgentes(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
-      // Obtener todos los agentes
+      // Obtener todos los agentes (o sólo los del alcance)
       const agentes = await this.userRepository.find({
         where: {
-          role: Roles.Agente
+          role: Roles.Agente,
+          ...this.userWhere(scope)
         }
       });
 
@@ -1537,12 +1606,13 @@ export class DashboardService {
    * Obtiene la distribución general de clientes Particulares vs Empresas
    * para todos los colaboradores
    */
-  async getDistribucionClientesGeneralColaboradores() {
+  async getDistribucionClientesGeneralColaboradores(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
-      // Obtener todos los colaboradores
+      // Obtener todos los colaboradores (o sólo los del alcance)
       const colaboradores = await this.userRepository.find({
         where: {
-          role: Roles.Colaborador
+          role: Roles.Colaborador,
+          ...this.userWhere(scope)
         }
       });
 
@@ -1596,10 +1666,10 @@ export class DashboardService {
   /**
    * Obtiene métricas agregadas (promedio) de todos los agentes
    */
-  async getMetricasAgregadasAgentes() {
+  async getMetricasAgregadasAgentes(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const agentes = await this.userRepository.find({
-        where: { role: Roles.Agente }
+        where: { role: Roles.Agente, ...this.userWhere(scope) }
       });
 
       if (agentes.length === 0) {
@@ -1616,14 +1686,16 @@ export class DashboardService {
         };
       }
 
-      // Obtener cumplimiento de objetivo promedio
+      // Obtener cumplimiento de objetivo: contratos del mes en curso vs objetivo mensual
       let totalVentas = 0;
-      const objetivoPorAgente = 140; // Objetivo predeterminado por agente
+      const objetivoPorAgente = OBJETIVO_MENSUAL_AGENTE;
+      const now = new Date();
 
       for (const agente of agentes) {
         const contracts = await this.contractRepository.count({
           where: {
             user: { id: agente.id },
+            createdAt: monthFilter(now.getFullYear(), now.getMonth()),
             payed: true,
             isDraft: false
           }
@@ -1668,10 +1740,7 @@ export class DashboardService {
         const contratos = await this.contractRepository.count({
           where: {
             user: { id: In(agentes.map(a => a.id)) },
-            createdAt: Between(
-              new Date(year, adjustedMonth, 1),
-              new Date(year, adjustedMonth + 1, 0)
-            ),
+            createdAt: monthFilter(year, adjustedMonth),
             payed: true
           }
         });
@@ -1680,10 +1749,7 @@ export class DashboardService {
         const liquidations = await this.liquidationRepository.find({
           where: {
             user: { id: In(agentes.map(a => a.id)) },
-            createdAt: Between(
-              new Date(year, adjustedMonth, 1),
-              new Date(year, adjustedMonth + 1, 0)
-            )
+            createdAt: monthFilter(year, adjustedMonth)
           },
           relations: ['liquidationContracts']
         });
@@ -1705,7 +1771,7 @@ export class DashboardService {
           mes: monthNames[adjustedMonth],
           comision: comisionMes,
           contratos: contratos,
-          ventasObjetivo: `${contratos}/${agentes.length * 140}`
+          ventasObjetivo: `${contratos}/${agentes.length * OBJETIVO_MENSUAL_AGENTE}`
         });
       }
 
@@ -1714,12 +1780,15 @@ export class DashboardService {
       const diasMes = new Date(currentYear, currentMonth + 1, 0).getDate();
       const mediaDiaria = comisionMesActual / diasMes;
 
-      // Calcular % conversión
+      // Calcular % conversión (historico.contratos ya es el promedio por agente)
       const contratosUltimoMes = historico[historico.length - 1]?.contratos || 0;
-      const porcentajeConversion = Math.round((contratosUltimoMes / (agentes.length * 140)) * 100);
+      const porcentajeConversion = Math.round((contratosUltimoMes / OBJETIVO_MENSUAL_AGENTE) * 100);
 
-      // Obtener tiempos de activación agregados
-      const tiemposActivacion = await this.getTiemposActivacionPorCompania();
+      // Obtener tiempos de activación agregados (de los agentes en alcance)
+      const tiemposActivacion = await this.getTiemposActivacionPorCompania(
+        undefined,
+        scope.userIds ? { userIds: agentes.map(a => a.id) } : GLOBAL_SCOPE
+      );
 
       return {
         cumplimientoObjetivo: {
@@ -1740,7 +1809,7 @@ export class DashboardService {
           percentage: porcentajeConversion,
           data: historico.map(h => ({
             month: h.mes,
-            value: Math.round((h.contratos / (agentes.length * 140)) * 100)
+            value: Math.round((h.contratos / OBJETIVO_MENSUAL_AGENTE) * 100)
           }))
         },
         comisionMedia: {
@@ -1769,10 +1838,10 @@ export class DashboardService {
   /**
    * Obtiene métricas agregadas (promedio) de todos los colaboradores
    */
-  async getMetricasAgregadasColaboradores() {
+  async getMetricasAgregadasColaboradores(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const colaboradores = await this.userRepository.find({
-        where: { role: Roles.Colaborador }
+        where: { role: Roles.Colaborador, ...this.userWhere(scope) }
       });
 
       if (colaboradores.length === 0) {
@@ -1816,10 +1885,7 @@ export class DashboardService {
         const contratos = await this.contractRepository.count({
           where: {
             user: { id: In(colaboradores.map(c => c.id)) },
-            createdAt: Between(
-              new Date(year, adjustedMonth, 1),
-              new Date(year, adjustedMonth + 1, 0)
-            ),
+            createdAt: monthFilter(year, adjustedMonth),
             payed: true
           }
         });
@@ -1850,16 +1916,17 @@ export class DashboardService {
   /**
    * Obtiene las posibles renovaciones generales de todos los agentes
    */
-  async getPosiblesRenovacionesGeneralAgentes() {
+  async getPosiblesRenovacionesGeneralAgentes(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const currentDate = new Date();
       const futureDate = new Date();
       futureDate.setMonth(futureDate.getMonth() + 3); // Próximos 3 meses
 
-      // Obtener todos los agentes
+      // Obtener todos los agentes (o sólo los del alcance)
       const agentes = await this.userRepository.find({
         where: {
-          role: Roles.Agente
+          role: Roles.Agente,
+          ...this.userWhere(scope)
         }
       });
 
@@ -1920,9 +1987,26 @@ export class DashboardService {
 
   // ===== SECCIÓN CLIENTES Y CONTRATOS =====
 
-  async getDistribucionClientes() {
+  async getDistribucionClientes(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
-      const customers = await this.customerRepository.find();
+      let customers;
+      if (scope.userIds) {
+        // Sólo clientes con algún contrato de los usuarios del alcance
+        customers = await this.customerRepository
+          .createQueryBuilder('customer')
+          .where(qb => {
+            const sub = qb.subQuery()
+              .select('contract.customerId')
+              .from(Contract, 'contract')
+              .where('contract.userId IN (:...scopeUserIds)')
+              .getQuery();
+            return `customer.id IN ${sub}`;
+          })
+          .setParameter('scopeUserIds', scope.userIds)
+          .getMany();
+      } else {
+        customers = await this.customerRepository.find();
+      }
 
       let particulares = 0;
       let empresas = 0;
@@ -1955,9 +2039,11 @@ export class DashboardService {
     }
   }
 
-  async getDistribucionPorServicios() {
+  async getDistribucionPorServicios(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
-      const contracts = await this.contractRepository.find();
+      const contracts = await this.contractRepository.find({
+        where: { ...this.ownerWhere(scope) }
+      });
 
       const serviciosMap = new Map();
 
@@ -1987,9 +2073,10 @@ export class DashboardService {
     }
   }
 
-  async getDistribucionPorCompania() {
+  async getDistribucionPorCompania(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const contracts = await this.contractRepository.find({
+        where: { ...this.ownerWhere(scope) },
         relations: ['company']
       });
 
@@ -2018,9 +2105,10 @@ export class DashboardService {
     }
   }
 
-  async getClientesReferidos() {
+  async getClientesReferidos(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const contracts = await this.contractRepository.find({
+        where: { ...this.ownerWhere(scope) },
         relations: ['channel']
       });
 
@@ -2049,19 +2137,20 @@ export class DashboardService {
     }
   }
 
-  async getContratosRenovables() {
+  async getContratosRenovables(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const currentDate = new Date();
       const futureDate = new Date();
       futureDate.setMonth(futureDate.getMonth() + 3); // Próximos 3 meses
 
-      const contratosRenovables = await this.contractRepository
+      const renovablesQb = this.contractRepository
         .createQueryBuilder('contract')
         .leftJoinAndSelect('contract.customer', 'customer')
         .leftJoinAndSelect('contract.company', 'company')
         .leftJoinAndSelect('contract.rate', 'rate')
         .where('contract.expiresAt IS NOT NULL')
-        .andWhere('contract.expiresAt BETWEEN :start AND :end', { start: currentDate, end: futureDate })
+        .andWhere('contract.expiresAt BETWEEN :start AND :end', { start: currentDate, end: futureDate });
+      const contratosRenovables = await this.applyScope(renovablesQb, 'contract', scope)
         .orderBy('contract.expiresAt', 'ASC')
         .getMany();
 
@@ -2102,17 +2191,18 @@ export class DashboardService {
 
   // ===== SECCIÓN PIZARRA SEMANAL =====
 
-  async getPizarraEnVivo() {
+  async getPizarraEnVivo(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const currentDate = new Date();
       const currentWeek = this.getWeekNumber(currentDate);
       const currentYear = currentDate.getFullYear();
       const weekDays = ['L', 'M', 'X', 'J', 'V'];
 
-      // Obtener todos los usuarios agentes y colaboradores
+      // Obtener todos los usuarios agentes y colaboradores (o sólo los del alcance)
       const agents = await this.userRepository.find({
         where: {
-          role: In([Roles.Agente, Roles.Colaborador])
+          role: In([Roles.Agente, Roles.Colaborador]),
+          ...this.userWhere(scope)
         }
       });
 
@@ -2129,7 +2219,7 @@ export class DashboardService {
           const dayContracts = await this.contractRepository.count({
             where: {
               user: { id: agent.id },
-              createdAt: Between(dayDate, nextDay),
+              createdAt: dateRange(dayDate, nextDay),
               payed: true
             }
           });
@@ -2139,7 +2229,7 @@ export class DashboardService {
         }
 
         // Objetivo semanal (basado en objetivo mensual / 4)
-        const objetivoSemanal = 35; // 140/4 aproximadamente
+        const objetivoSemanal = OBJETIVO_SEMANAL_AGENTE; // objetivo mensual / 4
         const fullName = `${agent.name} ${agent.firstSurname} ${agent.secondSurname}`.trim();
 
         return {
@@ -2164,7 +2254,7 @@ export class DashboardService {
 
       // Calcular objetivo semanal global
       const totalVentas = ranking.reduce((sum, a) => sum + a.totalSemana, 0);
-      const objetivoGlobal = ranking.length * 35;
+      const objetivoGlobal = ranking.length * OBJETIVO_SEMANAL_AGENTE;
 
       return {
         ranking,
@@ -2172,7 +2262,7 @@ export class DashboardService {
         tarde,
         totalVentas,
         objetivoGlobal,
-        porcentajeObjetivo: Math.min(100, Math.round((totalVentas / objetivoGlobal) * 100)),
+        porcentajeObjetivo: objetivoGlobal > 0 ? Math.min(100, Math.round((totalVentas / objetivoGlobal) * 100)) : 0,
         ultimaActualizacion: new Date()
       };
     } catch (error) {
@@ -2181,7 +2271,7 @@ export class DashboardService {
     }
   }
 
-  async getVentasPorTurno() {
+  async getVentasPorTurno(scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const currentMonth = new Date().getMonth();
       const currentYear = new Date().getFullYear();
@@ -2189,14 +2279,16 @@ export class DashboardService {
       const agentesManana = await this.userRepository.find({
         where: {
           shift: 'morning' as any,
-          role: In([Roles.Agente, Roles.Colaborador])
+          role: In([Roles.Agente, Roles.Colaborador]),
+          ...this.userWhere(scope)
         }
       });
 
       const agentesTarde = await this.userRepository.find({
         where: {
           shift: 'evening' as any,
-          role: In([Roles.Agente, Roles.Colaborador])
+          role: In([Roles.Agente, Roles.Colaborador]),
+          ...this.userWhere(scope)
         }
       });
 
@@ -2204,10 +2296,7 @@ export class DashboardService {
         return await this.contractRepository.count({
           where: {
             user: { id: agent.id },
-            createdAt: Between(
-              new Date(currentYear, currentMonth, 1),
-              new Date(currentYear, currentMonth + 1, 0)
-            ),
+            createdAt: monthFilter(currentYear, currentMonth),
             payed: true
           }
         });
@@ -2217,10 +2306,7 @@ export class DashboardService {
         return await this.contractRepository.count({
           where: {
             user: { id: agent.id },
-            createdAt: Between(
-              new Date(currentYear, currentMonth, 1),
-              new Date(currentYear, currentMonth + 1, 0)
-            ),
+            createdAt: monthFilter(currentYear, currentMonth),
             payed: true
           }
         });
@@ -2253,10 +2339,10 @@ export class DashboardService {
   /**
    * Obtiene solo los usuarios con rol de Agente
    */
-  async getAgentes(limit?: number) {
+  async getAgentes(limit?: number, scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const query: any = {
-        where: { role: Roles.Agente },
+        where: { role: Roles.Agente, ...this.userWhere(scope) },
         relations: ['contracts']
       };
 
@@ -2274,10 +2360,10 @@ export class DashboardService {
   /**
    * Obtiene solo los usuarios con rol de Colaborador
    */
-  async getColaboradores(limit?: number) {
+  async getColaboradores(limit?: number, scope: DashboardScope = GLOBAL_SCOPE) {
     try {
       const query: any = {
-        where: { role: Roles.Colaborador },
+        where: { role: Roles.Colaborador, ...this.userWhere(scope) },
         relations: ['contracts']
       };
 

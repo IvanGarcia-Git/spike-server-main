@@ -1,6 +1,7 @@
 import express, { Request, Response } from 'express';
 import { authenticateJWT } from '../middlewares/auth';
 import { DashboardService } from '../services/dashboard.service';
+import { Roles } from '../enums/roles.enum';
 
 const router = express.Router();
 const dashboardService = new DashboardService();
@@ -20,6 +21,12 @@ router.get('/:role/:id', async (req: Request, res: Response) => {
 
     if (isNaN(userId)) {
       return res.status(400).json({ message: 'ID de usuario inválido' });
+    }
+
+    // Un colaborador solo puede ver su propio perfil/estadísticas
+    const requester = (req as any).user;
+    if (requester?.role === Roles.Colaborador && Number(requester.userId) !== userId) {
+      return res.status(403).json({ message: 'No tienes permiso para ver estas estadísticas' });
     }
 
     const validRoles = ['agente', 'colaborador'];

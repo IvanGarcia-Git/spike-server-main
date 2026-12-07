@@ -1,4 +1,6 @@
 import { AppError } from "../errors/app-errors";
+import multer from "multer";
+import { MAX_UPLOAD_MB } from "../config/upload.config";
 
 /**
  * Interfaz para la respuesta de error estructurada
@@ -214,7 +216,23 @@ const errorHandler = (err: any, req: any, res: any, next: any) => {
     message = err.message;
     details = err.details;
   }
-  // 2. Verificar si es un error de base de datos
+  // 2. Errores de subida de archivos (multer): devolver un mensaje claro
+  else if (err instanceof multer.MulterError) {
+    if (err.code === "LIMIT_FILE_SIZE") {
+      statusCode = 413;
+      errorCode = "FILE_TOO_LARGE";
+      message = `El archivo supera el tamaño máximo de ${MAX_UPLOAD_MB} MB`;
+    } else if (err.code === "LIMIT_FILE_COUNT" || err.code === "LIMIT_UNEXPECTED_FILE") {
+      statusCode = 400;
+      errorCode = "UPLOAD_ERROR";
+      message = "Se han enviado demasiados archivos o un campo de archivo no esperado";
+    } else {
+      statusCode = 400;
+      errorCode = "UPLOAD_ERROR";
+      message = `Error al subir el archivo: ${err.message}`;
+    }
+  }
+  // 3. Verificar si es un error de base de datos
   else if (err.code && handleDatabaseError(err)) {
     const dbError = handleDatabaseError(err)!;
     statusCode = dbError.statusCode;

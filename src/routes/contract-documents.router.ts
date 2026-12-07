@@ -1,11 +1,12 @@
 import { authenticateJWT } from "../middlewares/auth";
 import { ContractDocumentsController } from "../controllers/contract-documents.controller";
 import multer from "multer";
+import { MAX_UPLOAD_BYTES } from "../config/upload.config";
 import { Router } from "express";
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 1024 * 1024 * 1024 },
+  limits: { fileSize: MAX_UPLOAD_BYTES },
 });
 
 const router = Router();

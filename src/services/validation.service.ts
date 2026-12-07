@@ -247,12 +247,18 @@ export module ValidationService {
 
     const cleaned = value.toUpperCase().replace(/[\s\-]/g, "");
 
-    // CUPS: ES + 16 dígitos + 2 letras de control (+ opcionalmente 2 caracteres más)
-    const cupsRegex = /^ES[0-9]{16}[A-Z]{2}([0-9][A-Z])?$/;
+    // CUPS: exactamente 20 caracteres (ES + 16 dígitos + 2 letras de control)
+    if (cleaned.length !== 20) {
+      throw new ValidationError(
+        `El CUPS debe tener exactamente 20 caracteres (tiene ${cleaned.length})`,
+        { field: fieldName, value }
+      );
+    }
+    const cupsRegex = /^ES[0-9]{16}[A-Z]{2}$/;
     if (!cupsRegex.test(cleaned)) {
       throw new InvalidFormatError(
         fieldName,
-        "ESXXXXXXXXXXXXXXXXXX (20-22 caracteres)",
+        "ES + 16 dígitos + 2 letras (20 caracteres)",
         fieldLabel
       );
     }

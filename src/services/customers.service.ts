@@ -86,15 +86,17 @@ export module CustomersService {
   };
 
   export const create = async (
-    customerData: Partial<Customer> & { requireEmail?: boolean }
+    customerData: Partial<Customer> & { requireEmail?: boolean; isDraft?: boolean }
   ): Promise<Customer> => {
     const customerRepository = dataSource.getRepository(Customer);
 
-    // Extraer requireEmail del body (default false - email es opcional)
-    const { requireEmail = false, ...customerFields } = customerData;
+    // Extraer requireEmail del body (default false - email es opcional).
+    // isDraft: el cliente pertenece a un contrato en borrador, así que se guarda
+    // con los datos que haya (solo se valida el formato de lo que venga relleno).
+    const { requireEmail = false, isDraft = false, ...customerFields } = customerData;
 
     // Validar datos del cliente
-    validateCustomerData(customerFields, true, requireEmail);
+    validateCustomerData(customerFields, !isDraft, isDraft ? false : requireEmail);
 
     const newCustomer = customerRepository.create(customerFields);
 
