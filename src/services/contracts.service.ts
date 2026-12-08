@@ -41,7 +41,8 @@ export module ContractsService {
    */
   const validateContractData = async (
     contractData: Partial<Contract>,
-    isCreate: boolean = true
+    isCreate: boolean = true,
+    existingCups?: string | null
   ): Promise<void> => {
     // Validar tipo de contrato
     if (isCreate || contractData.type !== undefined) {
@@ -61,7 +62,13 @@ export module ContractsService {
       if (isCreate && !contractData.isDraft) {
         ValidationService.required(contractData.cups, "cups", "CUPS");
       }
-      if (contractData.cups) {
+      // Los contratos antiguos pueden tener un CUPS de 22 caracteres: solo se valida
+      // al crear o cuando el CUPS cambia, para que se puedan seguir guardando.
+      const normalizeCups = (v?: string | null) =>
+        String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      const cupsUnchanged =
+        !isCreate && !!existingCups && normalizeCups(contractData.cups) === normalizeCups(existingCups);
+      if (contractData.cups && !cupsUnchanged) {
         ValidationService.cups(contractData.cups, "cups", "CUPS");
       }
     }
@@ -343,7 +350,7 @@ export module ContractsService {
     }
 
     // Validar datos del contrato (excepto campos que no se pueden cambiar)
-    await validateContractData(contractData, false);
+    await validateContractData(contractData, false, contractToUpdate.cups);
 
     if (contractData.telephonyData && contractToUpdate.telephonyData) {
       // Actualizar los campos simples de telephonyData
