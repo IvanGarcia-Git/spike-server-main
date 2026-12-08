@@ -42,8 +42,10 @@ export module ContractsService {
   const validateContractData = async (
     contractData: Partial<Contract>,
     isCreate: boolean = true,
-    existingCups?: string | null
+    existing?: { cups?: string | null; isDraft?: boolean } | null
   ): Promise<void> => {
+    // El contrato queda en borrador si así se envía o, al actualizar sin indicarlo, si ya lo era
+    const staysDraft = contractData.isDraft ?? (isCreate ? false : !!existing?.isDraft);
     // Validar tipo de contrato
     if (isCreate || contractData.type !== undefined) {
       ValidationService.required(contractData.type, "type", "Tipo de contrato");
@@ -66,9 +68,14 @@ export module ContractsService {
       // al crear o cuando el CUPS cambia, para que se puedan seguir guardando.
       const normalizeCups = (v?: string | null) =>
         String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      // Un borrador que pasa a contrato se valida siempre, aunque el CUPS no cambie.
       const cupsUnchanged =
-        !isCreate && !!existingCups && normalizeCups(contractData.cups) === normalizeCups(existingCups);
-      if (contractData.cups && !cupsUnchanged) {
+        !isCreate &&
+        !existing?.isDraft &&
+        !!existing?.cups &&
+        normalizeCups(contractData.cups) === normalizeCups(existing.cups);
+      // En borrador no se valida el formato: se aplica al guardar como contrato.
+      if (contractData.cups && !staysDraft && !cupsUnchanged) {
         ValidationService.cups(contractData.cups, "cups", "CUPS");
       }
     }
@@ -350,7 +357,7 @@ export module ContractsService {
     }
 
     // Validar datos del contrato (excepto campos que no se pueden cambiar)
-    await validateContractData(contractData, false, contractToUpdate.cups);
+    await validateContractData(contractData, false, contractToUpdate);
 
     if (contractData.telephonyData && contractToUpdate.telephonyData) {
       // Actualizar los campos simples de telephonyData

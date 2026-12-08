@@ -1,5 +1,6 @@
 import { Customer, CustomerCommercialStatus } from "../models/customer.entity";
 import { dataSource } from "../../app-data-source";
+import { Contract } from "../models/contract.entity";
 import { FindOptionsRelations, FindOptionsWhere } from "typeorm";
 import { ValidationService } from "./validation.service";
 import { NotFoundError, ValidationError } from "../errors/app-errors";
@@ -96,7 +97,11 @@ export module CustomersService {
     const { requireEmail = false, isDraft = false, ...customerFields } = customerData;
 
     // Validar datos del cliente
-    validateCustomerData(customerFields, !isDraft, isDraft ? false : requireEmail);
+    // En borrador no se valida nada: se guarda lo que haya, aunque esté incompleto
+    // o a medio escribir. Las validaciones se aplican al guardar como contrato.
+    if (!isDraft) {
+      validateCustomerData(customerFields, true, requireEmail);
+    }
 
     const newCustomer = customerRepository.create(customerFields);
 
@@ -124,7 +129,7 @@ export module CustomersService {
 
   export const update = async (
     uuid: string,
-    customerData: Partial<Customer>
+    customerData: Partial<Customer> & { isDraft?: boolean }
   ): Promise<Customer> => {
     const customerRepository = dataSource.getRepository(Customer);
     const customerToUpdate = await customerRepository.findOne({
@@ -135,10 +140,24 @@ export module CustomersService {
       throw new NotFoundError("Cliente", uuid);
     }
 
-    // Validar datos del cliente (formato solamente, no campos obligatorios)
-    validateCustomerData(customerData, false);
+    const { isDraft = false, ...customerFields } = customerData;
 
-    Object.assign(customerToUpdate, customerData);
+    // Borrador: no se valida nada, siempre que el cliente no tenga ya algún
+    // contrato definitivo (en ese caso sus datos deben seguir siendo válidos).
+    let skipValidation = false;
+    if (isDraft) {
+      const finalContracts = await dataSource
+        .getRepository(Contract)
+        .count({ where: { customerId: customerToUpdate.id, isDraft: false } });
+      skipValidation = finalContracts === 0;
+    }
+
+    if (!skipValidation) {
+      // Validar datos del cliente (formato solamente, no campos obligatorios)
+      validateCustomerData(customerFields, false);
+    }
+
+    Object.assign(customerToUpdate, customerFields);
     return await customerRepository.save(customerToUpdate);
   };
 
