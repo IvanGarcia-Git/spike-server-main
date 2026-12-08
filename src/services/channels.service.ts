@@ -99,6 +99,11 @@ export module ChannelsService {
     try {
       const channelRepository = dataSource.getRepository(Channel);
 
+      // Sin identificador TypeORM ignora el filtro y devolvería el primer canal de la tabla
+      if (!uuid || typeof uuid !== "string") {
+        throw new Error("channel-not-found");
+      }
+
       const channel = await channelRepository.findOne({ where: { uuid } });
 
       if (!channel) {

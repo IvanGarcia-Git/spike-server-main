@@ -97,6 +97,11 @@ export module ContractDocumentsService {
       const contractDocumentRepository =
         dataSource.getRepository(ContractDocument);
 
+      // Sin identificador TypeORM ignora el filtro y devolvería el primer documento de la tabla
+      if (!contractDocumentUuid || typeof contractDocumentUuid !== "string") {
+        throw new Error("contract-document-not-found");
+      }
+
       const contractDocument = await contractDocumentRepository.findOne({
         where: { uuid: contractDocumentUuid },
       });

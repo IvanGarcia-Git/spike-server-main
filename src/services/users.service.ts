@@ -325,6 +325,11 @@ export module UsersService {
       throw new ForbiddenError("eliminar usuarios", ErrorMessages.User.ONLY_MANAGERS_CAN_DELETE);
     }
 
+    // Sin identificador TypeORM ignora el filtro y devolvería el primer usuario de la tabla
+    if (!userUuid || typeof userUuid !== "string") {
+      throw new ValidationError("Falta el identificador del usuario a eliminar", { field: "userUuid" });
+    }
+
     const user = await dataSource.getRepository(User).findOne({
       where: { uuid: userUuid },
     });
@@ -376,14 +381,34 @@ export module UsersService {
     // Validar datos del usuario (formato solamente, no campos obligatorios)
     validateUserData(userData as Partial<CreateUserDTO>, false);
 
+    // Rol y permisos: nunca se toman tal cual del formulario.
+    const requestedRole = userData.role;
+    delete userData.role;
+    delete userData.isManager;
+    delete userData.groupId;
+    delete userData.parentGroupId;
+    delete (userData as any).id;
+    delete (userData as any).uuid;
+
+    // Un manager puede pasar a otro usuario de agente a colaborador y viceversa.
+    if (requestedRole && requestedRole !== user.role) {
+      const editable: string[] = [Roles.Agente, Roles.Colaborador];
+      if (!isManager || isUpdatingSelf) {
+        throw new ForbiddenError("cambiar el rol", ErrorMessages.User.ONLY_MANAGERS_CAN_UPDATE);
+      }
+      if (!editable.includes(requestedRole) || !editable.includes(user.role)) {
+        throw new ValidationError("Solo se puede cambiar el rol entre Agente y Colaborador", {
+          field: "role",
+        });
+      }
+      user.role = requestedRole;
+      user.isManager = requestedRole === Roles.Agente;
+    }
+
     if (userData?.password) {
       userData.password = await bcryptjs.hash(userData.password, 10);
     } else {
       delete userData.password;
-    }
-
-    if (userData.hasOwnProperty("isManager") && typeof userData.isManager === "string") {
-      userData.isManager = (userData.isManager as string).toLowerCase() === "true";
     }
 
     if (userImage) {
